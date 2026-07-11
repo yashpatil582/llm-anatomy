@@ -1,0 +1,27 @@
+[project]
+name = "llm-anatomy"
+version = "0.1.0"
+description = "From-scratch PyTorch reimplementations of LLM architectures, verified logit-for-logit against HF transformers"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.3",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.23",
+    "tokenizers>=0.19",
+]
+
+[project.optional-dependencies]
+# transformers is ONLY needed as the reference implementation for verify.py;
+# model code and generate.py never import it.
+verify = ["transformers>=4.45,<5"]
+dev = ["transformers>=4.45,<5", "pytest>=8"]
+
+# This repo is meant to be run from its root (python verify.py / python generate.py),
+# not installed as a package. pip install -e ".[verify]" is supported purely as a
+# convenient way to pull dependencies; it installs no modules.
+[tool.setuptools]
+py-modules = []
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
