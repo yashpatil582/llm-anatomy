@@ -34,8 +34,11 @@ def sample_top_p(
     sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
     cumulative = torch.cumsum(sorted_probs, dim=-1)
     # Drop a token once the mass BEFORE it already reaches top_p. The first
-    # token's "mass before" is 0, so the top-1 token can never be dropped.
-    sorted_probs[(cumulative - sorted_probs) >= top_p] = 0.0
+    # column is cleared structurally so the top-1 token survives even top_p=0
+    # (where "mass before" 0 >= 0 would otherwise zero the whole distribution).
+    drop = (cumulative - sorted_probs) >= top_p
+    drop[..., 0] = False
+    sorted_probs[drop] = 0.0
     sorted_probs /= sorted_probs.sum(dim=-1, keepdim=True)
 
     choice = torch.multinomial(sorted_probs, num_samples=1, generator=generator)

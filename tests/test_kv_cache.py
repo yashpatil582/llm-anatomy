@@ -106,7 +106,7 @@ def test_reset_then_reuse_matches_fresh_cache():
     assert_close(fresh, first, rtol=0, atol=0)
 
 
-def test_multi_token_continuation_asserts():
+def test_multi_token_continuation_raises():
     model = make_model()
     torch.manual_seed(4)
     ids = torch.randint(0, TINY.vocab_size, (1, 5))
@@ -114,5 +114,6 @@ def test_multi_token_continuation_asserts():
 
     with torch.no_grad():
         model(ids[:, :3], cache)
-        with pytest.raises(AssertionError):
+        # A real ValueError (not an assert) so the guard survives python -O.
+        with pytest.raises(ValueError):
             model(ids[:, 3:5], cache)

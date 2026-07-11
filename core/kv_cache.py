@@ -46,6 +46,14 @@ class KVCache:
         k_new/v_new: (batch, num_kv_heads, T_new, head_dim) — post-RoPE keys.
         Returns (batch, num_kv_heads, seq_len_after, head_dim) views.
         """
+        expected = (self.k.shape[1], self.k.shape[2], k_new.shape[-2], self.k.shape[-1])
+        if k_new.shape != expected or v_new.shape != expected:
+            # Slice assignment would silently BROADCAST a (1, ...) tensor across
+            # batch rows or kv heads — reject anything but the exact shape.
+            raise ValueError(
+                f"KVCache.update expects shape {expected}, "
+                f"got k {tuple(k_new.shape)} / v {tuple(v_new.shape)}"
+            )
         start = self._lens[layer_idx]
         end = start + k_new.shape[-2]
         if end > self.max_seq_len:

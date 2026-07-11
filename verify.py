@@ -117,11 +117,12 @@ def reference_pass(source_repo: str, prompt_ids: list[list[int]], steps: int) ->
     hf_tokenizer = transformers.AutoTokenizer.from_pretrained(source_repo)
     for prompt, ids in zip(PROMPTS, prompt_ids):
         hf_ids = hf_tokenizer.encode(prompt)
-        assert ids == hf_ids, (
-            f"tokenizer mismatch on {prompt!r}:\n"
-            f"  ours:          {ids}\n"
-            f"  AutoTokenizer: {hf_ids}"
-        )
+        if ids != hf_ids:  # a real raise, not an assert: the gate must survive python -O
+            raise RuntimeError(
+                f"tokenizer mismatch on {prompt!r}:\n"
+                f"  ours:          {ids}\n"
+                f"  AutoTokenizer: {hf_ids}"
+            )
 
     progress(f"pass A: loading HF reference {source_repo} (fp32, CPU, default sdpa attention)")
     ref = transformers.AutoModelForCausalLM.from_pretrained(source_repo, torch_dtype=torch.float32)
@@ -214,11 +215,12 @@ def verify_model(model_key: str, spec: "weights.ArchSpec", steps: int, allow_mir
     cfg = spec.config
     progress(f"\n=== {cfg.name} · parity vs {cfg.hf_repo} · {len(PROMPTS)} prompts x {steps} steps ===")
 
-    # Resolve the weight source and get our tokenizer. The model object from
-    # this call is dropped straight away: it must not be resident while the HF
-    # reference runs (8 GB RAM — one ~5 GB fp32 model at a time).
+    # Resolve the weight source and get our tokenizer WITHOUT building the model:
+    # our model must not be materialized while the HF reference runs (8 GB RAM —
+    # one ~5 GB fp32 model at a time), and building it here just to throw it away
+    # would double the checkpoint I/O.
     try:
-        model, tokenizer, source_repo = weights.load_model(model_key, device="cpu", dtype=torch.float32)
+        snapshot_path, source_repo = weights.download(model_key)
     except weights.GatedModelUnavailable as err:
         progress(str(err))
         if not (allow_mirror and spec.mirror_repo):
@@ -232,11 +234,8 @@ def verify_model(model_key: str, spec: "weights.ArchSpec", steps: int, allow_mir
                 source_repo=None, official=False, status="SKIPPED",
             )
         progress(f"--allow-mirror: retrying with {spec.mirror_repo} (dev only, NOT publishable)")
-        model, tokenizer, source_repo = weights.load_model(
-            model_key, device="cpu", dtype=torch.float32, repo_override=spec.mirror_repo
-        )
-    del model
-    gc.collect()
+        snapshot_path, source_repo = weights.download(model_key, repo_override=spec.mirror_repo)
+    tokenizer = weights.Tokenizer(snapshot_path)
 
     official = source_repo == cfg.hf_repo
     prompt_ids = [tokenizer.encode(p) for p in PROMPTS]

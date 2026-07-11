@@ -192,10 +192,14 @@ class Qwen25(nn.Module):
         """
         B, T = input_ids.shape
         past = cache.seq_len if cache is not None else 0
-        assert past == 0 or T == 1, (
-            "multi-token continuation of a non-empty cache is not supported "
-            "(is_causal alignment would silently break) — prefill once, then decode one token at a time"
-        )
+        if past > 0 and T > 1:
+            # A real raise, not an assert: under `python -O` an assert vanishes and
+            # sdpa's is_causal would align the mask top-left for q_len != kv_len,
+            # silently producing garbage attention instead of an error.
+            raise ValueError(
+                "multi-token continuation of a non-empty cache is not supported — "
+                "prefill once, then decode one token at a time"
+            )
 
         h = self.embed_tokens(input_ids)
 
@@ -232,7 +236,8 @@ class Qwen25(nn.Module):
         )
 
     def set_attn_impl(self, impl: str) -> None:
-        assert impl in ("sdpa", "eager")
+        if impl not in ("sdpa", "eager"):
+            raise ValueError(f"attn_impl must be 'sdpa' or 'eager', got {impl!r}")
         for layer in self.layers:
             layer.attn.attn_impl = impl
 

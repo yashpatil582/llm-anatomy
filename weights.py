@@ -23,6 +23,7 @@ from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
 from safetensors import safe_open
 
 from config import ModelConfig
+from models.llama3 import LLAMA32_1B, Llama3
 from models.qwen25 import QWEN25_0_5B, Qwen25
 from tokenizer import Tokenizer
 
@@ -41,7 +42,9 @@ class ArchSpec:
 
 REGISTRY: dict[str, ArchSpec] = {
     "qwen25": ArchSpec(QWEN25_0_5B, Qwen25, gated=False, mirror_repo=None),
-    # "llama3" is added in milestone M5 (models/llama3.py does not exist yet).
+    # The mirror is a dev-only fallback (tensor-identical re-upload); verify.py
+    # structurally refuses to publish mirror-sourced results to the parity table.
+    "llama3": ArchSpec(LLAMA32_1B, Llama3, gated=True, mirror_repo="unsloth/Llama-3.2-1B"),
 }
 
 # Weights, configs, and tokenizer files only — never .bin duplicates or READMEs.
@@ -178,13 +181,16 @@ def load_model(
                     raise RuntimeError(
                         f"{hf_name} maps to {ours}, already filled by {assigned[ours]}"
                     )
-                assert ours in dst, f"{hf_name} maps to {ours}, not a model parameter"
+                if ours not in dst:
+                    raise RuntimeError(f"{hf_name} maps to {ours}, not a model parameter")
                 tensor = f.get_tensor(hf_name)
-                # copy_ would silently broadcast a mismatched shape — check first.
-                assert dst[ours].shape == tensor.shape, (
-                    f"{hf_name}: checkpoint shape {tuple(tensor.shape)} != "
-                    f"model shape {tuple(dst[ours].shape)}"
-                )
+                # copy_ would silently broadcast a mismatched shape — check first
+                # (a real raise, not an assert: strictness must survive python -O).
+                if dst[ours].shape != tensor.shape:
+                    raise RuntimeError(
+                        f"{hf_name}: checkpoint shape {tuple(tensor.shape)} != "
+                        f"model shape {tuple(dst[ours].shape)}"
+                    )
                 with torch.no_grad():
                     dst[ours].copy_(tensor)
                 assigned[ours] = hf_name
