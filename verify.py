@@ -4,8 +4,9 @@ This is the repo's central claim, made falsifiable. For every model we demand,
 in fp32 on CPU (these are the official numbers, so there is no device flag):
 
   1. max |ours - reference| < 1e-3 over the full prompt prefill logits AND every
-     step of a greedy continuation (default 50 steps), on 5 fixed prompts;
-  2. greedy top-1 agreement on every continuation step (5 x steps in total).
+     step of a greedy continuation (default 50 steps), on 5 fixed prompts (plus
+     any per-model extras — Mistral adds a >4500-token sliding-window probe);
+  2. greedy top-1 agreement on every continuation step (prompts x steps).
 
 Why two passes? This machine has 8 GB of RAM and Llama-3.2-1B in fp32 is ~5 GB
 per copy, so the HF reference and our model are never resident at the same time:

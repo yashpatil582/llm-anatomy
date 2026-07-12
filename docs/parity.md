@@ -3,6 +3,10 @@
 | Model | Weights | Max abs logit diff | Mean abs logit diff | Greedy top-1 | Status |
 |---|---|---:|---:|---:|---|
 | Qwen2.5-0.5B | Qwen/Qwen2.5-0.5B | 0.00e+00 | 0.00e+00 | 250/250 | PASS |
-| Llama-3.2-1B | meta-llama/Llama-3.2-1B | — | — | — | SKIPPED (gated) |
+| Llama-3.2-1B | meta-llama/Llama-3.2-1B | 0.00e+00 | 0.00e+00 | 250/250 | PASS |
+| Gemma-2-2B | google/gemma-2-2b | 7.72e-05 | 1.47e-06 | 250/250 | PASS |
+| Mistral-7B-v0.1 | mistralai/Mistral-7B-v0.1 | — | — | — | PENDING (remote verification) |
 
-*Llama-3.2-1B parity was additionally confirmed against the tensor-identical unsloth/Llama-3.2-1B mirror during development; the row above will be populated only from official meta-llama weights.*
+## Harness validity check
+
+*Negative control (`python verify.py --negative-control`, 2026-07-11): after a clean PASS on Qwen2.5-0.5B, one mid-layer weight was perturbed in our model only (`layers.12.mlp.down_proj.weight *= 1.01`) and pass B was rerun against the same recorded reference. The harness reported FAIL: max abs logit diff 9.91e-02 (gate: 1e-03), greedy top-1 249/250 — the comparator detects real deviations.*
