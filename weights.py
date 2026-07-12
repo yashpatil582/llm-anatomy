@@ -12,6 +12,7 @@ parameter, every parameter must be written exactly once, and shapes must match
 exactly, or we raise with the offenders listed.
 """
 
+import json
 import os
 import sys
 from dataclasses import dataclass
@@ -21,8 +22,10 @@ import torch
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
 from safetensors import safe_open
+from safetensors.torch import load_file, save_file
 
 from config import ModelConfig
+from core.rope import compute_inv_freq
 from models.llama3 import LLAMA32_1B, Llama3
 from models.qwen25 import QWEN25_0_5B, Qwen25
 from tokenizer import Tokenizer
@@ -140,21 +143,122 @@ def map_hf_name(hf_name: str) -> str | None:
     raise KeyError(f"unrecognized checkpoint tensor name: {hf_name!r}")
 
 
+# One fp32 shard should stay comfortably under RAM even while another is in flight.
+_FP32_SHARD_BYTES = 1_500_000_000
+
+
+def ensure_fp32_shards(snapshot_path: Path, repo: str) -> Path:
+    """Convert a bf16 checkpoint to fp32 safetensors shards on disk, once.
+
+    Why this exists: fp32 weights held in ordinary (anonymous) memory must round-
+    trip through swap when the OS evicts them — on a small-RAM machine a ~5 GB
+    model thrashes to a standstill. safetensors loads CPU tensors ZERO-COPY from
+    an mmap, so weights read from an fp32 file on disk are file-backed, clean
+    pages: the OS can drop and re-read them freely, no swap involved. The
+    bf16 -> fp32 cast is exact, so the logits are bit-identical either way.
+    """
+    out = Path.home() / ".cache" / "llm-anatomy" / "fp32" / repo.replace("/", "__")
+    manifest = out / "MANIFEST.json"
+    if manifest.exists():
+        return out
+    out.mkdir(parents=True, exist_ok=True)
+
+    shards = sorted(snapshot_path.glob("*.safetensors"))
+    if not shards:
+        raise RuntimeError(f"no *.safetensors files in snapshot {snapshot_path}")
+
+    written: list[str] = []
+    buf: dict[str, torch.Tensor] = {}
+    buf_bytes = 0
+    n_keys = 0
+
+    def flush() -> None:
+        nonlocal buf, buf_bytes
+        if not buf:
+            return
+        name = f"fp32-{len(written):02d}.safetensors"
+        save_file(buf, str(out / name))
+        written.append(name)
+        buf, buf_bytes = {}, 0
+
+    for shard in shards:
+        with safe_open(shard, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                buf[key] = f.get_tensor(key).to(torch.float32)
+                buf_bytes += buf[key].numel() * 4
+                n_keys += 1
+                if buf_bytes >= _FP32_SHARD_BYTES:
+                    flush()
+    flush()
+
+    # The manifest is written last: its presence means the conversion completed.
+    manifest.write_text(json.dumps({"source_repo": repo, "files": written, "n_keys": n_keys}))
+    return out
+
+
+def load_fp32_state(fp32_dir: Path) -> dict[str, torch.Tensor]:
+    """mmap every fp32 shard; returns HF-named, file-backed fp32 tensors."""
+    manifest = json.loads((fp32_dir / "MANIFEST.json").read_text())
+    state: dict[str, torch.Tensor] = {}
+    for name in manifest["files"]:
+        state.update(load_file(str(fp32_dir / name)))
+    if len(state) != manifest["n_keys"]:
+        raise RuntimeError(f"fp32 cache at {fp32_dir} is incomplete — delete it and retry")
+    return state
+
+
 def load_model(
     model_key: str,
     device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.float32,
     repo_override: str | None = None,
+    low_mem: bool = False,
 ) -> tuple[torch.nn.Module, Tokenizer, str]:
     """Build the model, strictly load official weights, return (model, tokenizer, source_repo).
 
-    Loading is memory-conscious: checkpoint tensors are copied into the live
-    parameters one at a time (peak memory ≈ model + one tensor), never
+    Default loading is memory-conscious: checkpoint tensors are copied into the
+    live parameters one at a time (peak memory ≈ model + one tensor), never
     materializing a second full state dict. copy_ also performs the
     bf16 -> target-dtype cast in place.
+
+    low_mem=True (cpu + fp32 only) goes further for models that do not fit in
+    RAM: parameters are ASSIGNED from an mmap'd fp32 copy of the checkpoint
+    (see ensure_fp32_shards) instead of copied, so the weights stay file-backed
+    and the OS pages them in on demand rather than thrashing swap.
     """
     spec = REGISTRY[model_key]
     snapshot_path, repo = download(model_key, repo_override)
+
+    if low_mem:
+        if device not in ("cpu", torch.device("cpu")) or dtype != torch.float32:
+            raise ValueError("low_mem loading supports only device='cpu', dtype=float32")
+        fp32_dir = ensure_fp32_shards(snapshot_path, repo)
+        hf_state = load_fp32_state(fp32_dir)
+
+        mapped: dict[str, torch.Tensor] = {}
+        assigned: dict[str, str] = {}
+        for hf_name, tensor in hf_state.items():
+            ours = map_hf_name(hf_name)  # raises KeyError on unknown names
+            if ours is None:
+                continue
+            if ours in assigned:
+                raise RuntimeError(f"{hf_name} maps to {ours}, already filled by {assigned[ours]}")
+            mapped[ours] = tensor
+            assigned[ours] = hf_name
+
+        # meta construction allocates nothing; assign=True then swaps the meta
+        # parameters for the mmap-backed tensors (strict=True still validates
+        # missing/unexpected keys and shape mismatches).
+        with torch.device("meta"):
+            model = spec.model_cls(spec.config)
+        model.load_state_dict(mapped, assign=True, strict=True)
+        # inv_freq was created under the meta context — rebuild it for real.
+        model.inv_freq = compute_inv_freq(
+            spec.config.head_dim, spec.config.rope_theta, spec.config.rope_scaling
+        )
+        model.eval()
+        model.requires_grad_(False)
+        return model, Tokenizer(snapshot_path), repo
 
     model = spec.model_cls(spec.config)
     if dtype != torch.float32:

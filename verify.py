@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,7 +108,49 @@ def _import_transformers():
     return transformers
 
 
-def reference_pass(source_repo: str, prompt_ids: list[list[int]], steps: int) -> list[PromptRecord]:
+def _load_reference_low_mem(transformers, snapshot_path: "Path", fp32_dir: "Path"):
+    """Build the HF reference with mmap-backed fp32 weights (see weights.ensure_fp32_shards).
+
+    Same architecture code, same config, same fp32 values as from_pretrained —
+    but the parameters are ASSIGNED from an mmap of the fp32 file instead of
+    materialized in anonymous memory, so a model bigger than RAM streams from
+    disk instead of thrashing swap. Numerically identical either way.
+    """
+    import weights
+
+    cfg = transformers.AutoConfig.from_pretrained(snapshot_path)
+    with torch.device("meta"):
+        ref = transformers.AutoModelForCausalLM.from_config(cfg, torch_dtype=torch.float32)
+
+    result = ref.load_state_dict(weights.load_fp32_state(fp32_dir), assign=True, strict=False)
+    missing = [k for k in result.missing_keys if k != "lm_head.weight"]  # tied; absent from checkpoint
+    if missing or result.unexpected_keys:
+        raise RuntimeError(
+            f"low-mem reference load mismatch: missing {missing}, unexpected {list(result.unexpected_keys)}"
+        )
+    ref.tie_weights()  # points the meta lm_head at the mmap'd embedding matrix
+
+    # Non-persistent buffers (the rotary embedding's inv_freq) were created under
+    # the meta context and are not in the checkpoint — rebuild those modules for real.
+    for module in ref.modules():
+        rot = getattr(module, "rotary_emb", None)
+        if rot is not None and any(b.is_meta for b in rot.buffers()):
+            module.rotary_emb = type(rot)(config=cfg, device="cpu")
+
+    leftovers = [n for n, t in list(ref.named_parameters()) + list(ref.named_buffers()) if t.is_meta]
+    if leftovers:
+        raise RuntimeError(f"meta tensors remain after low-mem reference load: {leftovers}")
+    ref.eval()
+    return ref
+
+
+def reference_pass(
+    source_repo: str,
+    snapshot_path: "Path",
+    prompt_ids: list[list[int]],
+    steps: int,
+    low_mem: bool,
+) -> list[PromptRecord]:
     """Pass A: run HF transformers and record everything pass B will compare against."""
     transformers = _import_transformers()
 
@@ -124,9 +167,16 @@ def reference_pass(source_repo: str, prompt_ids: list[list[int]], steps: int) ->
                 f"  AutoTokenizer: {hf_ids}"
             )
 
-    progress(f"pass A: loading HF reference {source_repo} (fp32, CPU, default sdpa attention)")
-    ref = transformers.AutoModelForCausalLM.from_pretrained(source_repo, torch_dtype=torch.float32)
-    ref.eval()
+    if low_mem:
+        progress(f"pass A: loading HF reference {source_repo} (fp32, CPU, sdpa, mmap low-mem mode)")
+        import weights
+
+        fp32_dir = weights.ensure_fp32_shards(snapshot_path, source_repo)
+        ref = _load_reference_low_mem(transformers, snapshot_path, fp32_dir)
+    else:
+        progress(f"pass A: loading HF reference {source_repo} (fp32, CPU, default sdpa attention)")
+        ref = transformers.AutoModelForCausalLM.from_pretrained(source_repo, torch_dtype=torch.float32)
+        ref.eval()
 
     records: list[PromptRecord] = []
     with torch.inference_mode():
@@ -160,7 +210,7 @@ def reference_pass(source_repo: str, prompt_ids: list[list[int]], steps: int) ->
 
 
 def our_pass(
-    model_key: str, source_repo: str, records: list[PromptRecord], steps: int
+    model_key: str, source_repo: str, records: list[PromptRecord], steps: int, low_mem: bool
 ) -> tuple[float, float, int]:
     """Pass B: replay the recorded prompts through OUR model's KV-cache decode
     path (the same code generate.py runs, so parity doubles as a cache test).
@@ -170,8 +220,10 @@ def our_pass(
     """
     import weights
 
-    progress(f"pass B: loading our {model_key} from {source_repo} (fp32, CPU)")
-    model, _, _ = weights.load_model(model_key, device="cpu", dtype=torch.float32, repo_override=source_repo)
+    progress(f"pass B: loading our {model_key} from {source_repo} (fp32, CPU{', mmap low-mem mode' if low_mem else ''})")
+    model, _, _ = weights.load_model(
+        model_key, device="cpu", dtype=torch.float32, repo_override=source_repo, low_mem=low_mem
+    )
 
     max_abs = 0.0
     abs_sum = 0.0  # accumulated in float64: fp32 would lose digits summing ~40M tiny diffs
@@ -208,7 +260,9 @@ def our_pass(
     return max_abs, abs_sum / n_elems, agree
 
 
-def verify_model(model_key: str, spec: "weights.ArchSpec", steps: int, allow_mirror: bool) -> Row:
+def verify_model(
+    model_key: str, spec: "weights.ArchSpec", steps: int, allow_mirror: bool, force_low_mem: bool = False
+) -> Row:
     """Run the full two-pass parity check for one model; returns its table row."""
     import weights
 
@@ -240,8 +294,20 @@ def verify_model(model_key: str, spec: "weights.ArchSpec", steps: int, allow_mir
     official = source_repo == cfg.hf_repo
     prompt_ids = [tokenizer.encode(p) for p in PROMPTS]
 
-    records = reference_pass(source_repo, prompt_ids, steps)
-    max_abs, mean_abs, agree = our_pass(model_key, source_repo, records, steps)
+    # Low-mem (mmap) mode when the fp32 weights alone would eat >40% of physical
+    # RAM: anonymous fp32 pages of that size thrash swap on this class of machine.
+    with torch.device("meta"):
+        n_params = sum(p.numel() for p in spec.model_cls(cfg).parameters())
+    ram_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    low_mem = force_low_mem or (n_params * 4 > 0.4 * ram_bytes)
+    if low_mem:
+        progress(
+            f"low-mem mode: {n_params * 4 / 2**30:.1f} GB fp32 weights vs "
+            f"{ram_bytes / 2**30:.0f} GB RAM — weights will be mmap'd from an fp32 on-disk copy"
+        )
+
+    records = reference_pass(source_repo, snapshot_path, prompt_ids, steps, low_mem)
+    max_abs, mean_abs, agree = our_pass(model_key, source_repo, records, steps, low_mem)
 
     agree_total = len(PROMPTS) * steps
     status = "PASS" if (max_abs < PASS_MAX_ABS and agree == agree_total) else "FAIL"
@@ -342,6 +408,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="if official weights are gated and unavailable, verify against the "
         "community mirror (dev only — never written to --out)",
     )
+    parser.add_argument(
+        "--low-mem",
+        action="store_true",
+        help="force mmap low-mem mode (fp32 weights streamed from an on-disk copy); "
+        "otherwise enabled automatically when a model would not fit comfortably in RAM",
+    )
     return parser
 
 
@@ -363,7 +435,10 @@ def main(argv: list[str] | None = None) -> int:
     # Fail fast on the missing extra before any multi-gigabyte download starts.
     transformers = _import_transformers()
 
-    rows = [verify_model(key, weights.REGISTRY[key], args.steps, args.allow_mirror) for key in keys]
+    rows = [
+        verify_model(key, weights.REGISTRY[key], args.steps, args.allow_mirror, args.low_mem)
+        for key in keys
+    ]
 
     progress("")  # separates the progress stream from the table when both hit a terminal
     print(console_table(rows))
