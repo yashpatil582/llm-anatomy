@@ -30,22 +30,40 @@ labeled, but are NEVER written to --out. The published table (docs/parity.md)
 only ever shows results from official weights — enforced in code via each row's
 `official` flag, not by convention.
 
+Negative control (--negative-control): a harness that never fails is
+indistinguishable from a broken one. After the normal passes, one mid-layer
+weight in OUR model is scaled by 1.01 and pass B reruns against the same
+recorded reference; the harness must report FAIL with large diffs, or the
+comparator itself is broken (exit 2). The most recent control result is
+persisted to docs/negative_control.json and published with --out as a
+"Harness validity check" note. With --model all the control runs on qwen25
+only — one control validates the comparator; repeating it per model would
+just double the multi-hour mmap runs.
+
 Usage:
     python verify.py                                  # all models, 50 steps
     python verify.py --model qwen25 --out docs/parity.md
+    python verify.py --model qwen25 --negative-control
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import gc
+import json
 import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import torch
 from torch import Tensor
+
+# The most recent negative-control result lives here so the "Harness validity
+# check" note survives later --out regenerations that skip the control itself.
+CONTROL_FILE = Path(__file__).resolve().parent / "docs" / "negative_control.json"
 
 # The five fixed parity prompts — short factual, code, CJK/multilingual, numeric
 # sequence, and long prose. Frozen: the README table is only comparable across
@@ -94,6 +112,21 @@ class Row:
 def progress(msg: str) -> None:
     """Liveness for the long fp32 CPU run — stderr, so stdout stays a clean table."""
     print(msg, file=sys.stderr, flush=True)
+
+
+def perturb_mid_layer(model: torch.nn.Module) -> str:
+    """Scale one mid-layer weight by 1.01 — the negative-control fault injection.
+
+    The parameter is REPLACED, not written in place: in low-mem mode parameters
+    are read-only mmap-backed tensors, and even outside it the original storage
+    must stay pristine. Returns a description for the control record.
+    """
+    idx = len(model.layers) // 2
+    mlp = model.layers[idx].mlp
+    mlp.down_proj.weight = torch.nn.Parameter(
+        mlp.down_proj.weight * 1.01, requires_grad=False
+    )
+    return f"layers.{idx}.mlp.down_proj.weight *= 1.01"
 
 
 def _import_transformers():
@@ -210,13 +243,19 @@ def reference_pass(
 
 
 def our_pass(
-    model_key: str, source_repo: str, records: list[PromptRecord], steps: int, low_mem: bool
-) -> tuple[float, float, int]:
+    model_key: str,
+    source_repo: str,
+    records: list[PromptRecord],
+    steps: int,
+    low_mem: bool,
+    perturb: Callable[[torch.nn.Module], str] | None = None,
+) -> tuple[float, float, int, str | None]:
     """Pass B: replay the recorded prompts through OUR model's KV-cache decode
     path (the same code generate.py runs, so parity doubles as a cache test).
 
-    Returns (max_abs_diff, mean_abs_diff, top1_agreements) over the prefill
-    logits plus every continuation step's logits.
+    `perturb`, when given, deliberately corrupts the freshly loaded model (the
+    negative control) — the returned description is the 4th tuple element.
+    Returns (max_abs_diff, mean_abs_diff, top1_agreements, perturb_desc).
     """
     import weights
 
@@ -224,6 +263,11 @@ def our_pass(
     model, _, _ = weights.load_model(
         model_key, device="cpu", dtype=torch.float32, repo_override=source_repo, low_mem=low_mem
     )
+
+    perturb_desc = None
+    if perturb is not None:
+        perturb_desc = perturb(model)
+        progress(f"pass B (negative control): perturbed {perturb_desc}")
 
     max_abs = 0.0
     abs_sum = 0.0  # accumulated in float64: fp32 would lose digits summing ~40M tiny diffs
@@ -257,13 +301,23 @@ def our_pass(
 
     del model
     gc.collect()
-    return max_abs, abs_sum / n_elems, agree
+    return max_abs, abs_sum / n_elems, agree, perturb_desc
 
 
 def verify_model(
-    model_key: str, spec: "weights.ArchSpec", steps: int, allow_mirror: bool, force_low_mem: bool = False
-) -> Row:
-    """Run the full two-pass parity check for one model; returns its table row."""
+    model_key: str,
+    spec: "weights.ArchSpec",
+    steps: int,
+    allow_mirror: bool,
+    force_low_mem: bool = False,
+    negative_control: bool = False,
+) -> tuple[Row, dict | None]:
+    """Run the full two-pass parity check for one model; returns (row, control).
+
+    `control` is None unless negative_control=True, in which case pass B runs a
+    second time with one mid-layer weight perturbed (reusing the recorded
+    reference) and the dict captures what the harness reported for it.
+    """
     import weights
 
     cfg = spec.config
@@ -286,7 +340,7 @@ def verify_model(
             return Row(
                 name=cfg.name, official_repo=cfg.hf_repo,
                 source_repo=None, official=False, status="SKIPPED",
-            )
+            ), None
         progress(f"--allow-mirror: retrying with {spec.mirror_repo} (dev only, NOT publishable)")
         snapshot_path, source_repo = weights.download(model_key, repo_override=spec.mirror_repo)
     tokenizer = weights.Tokenizer(snapshot_path)
@@ -307,11 +361,36 @@ def verify_model(
         )
 
     records = reference_pass(source_repo, snapshot_path, prompt_ids, steps, low_mem)
-    max_abs, mean_abs, agree = our_pass(model_key, source_repo, records, steps, low_mem)
+    max_abs, mean_abs, agree, _ = our_pass(model_key, source_repo, records, steps, low_mem)
 
     agree_total = len(PROMPTS) * steps
     status = "PASS" if (max_abs < PASS_MAX_ABS and agree == agree_total) else "FAIL"
     progress(f"{cfg.name}: max {max_abs:.2e} · mean {mean_abs:.2e} · top-1 {agree}/{agree_total} → {status}")
+
+    control = None
+    if negative_control:
+        progress(f"negative control: rerunning pass B for {cfg.name} with one weight perturbed — this MUST fail")
+        c_max, c_mean, c_agree, c_desc = our_pass(
+            model_key, source_repo, records, steps, low_mem, perturb=perturb_mid_layer
+        )
+        c_failed = c_max >= PASS_MAX_ABS or c_agree < agree_total
+        progress(
+            f"negative control: max {c_max:.2e} · mean {c_mean:.2e} · top-1 {c_agree}/{agree_total} → "
+            f"{'FAIL (as expected — comparator works)' if c_failed else 'PASS (COMPARATOR BROKEN)'}"
+        )
+        control = {
+            "model": cfg.name,
+            "perturbation": c_desc,
+            "max_abs": c_max,
+            "mean_abs": c_mean,
+            "agree": c_agree,
+            "agree_total": agree_total,
+            "harness_detected_fault": c_failed,
+            "date": datetime.date.today().isoformat(),
+            "torch": torch.__version__,
+            "transformers": _import_transformers().__version__,
+        }
+
     return Row(
         name=cfg.name,
         official_repo=cfg.hf_repo,
@@ -322,7 +401,7 @@ def verify_model(
         mean_abs=mean_abs,
         agree=agree,
         agree_total=agree_total,
-    )
+    ), control
 
 
 _TABLE_HEADER = [
@@ -349,11 +428,14 @@ def console_table(rows: list[Row]) -> str:
     return "\n".join([*_TABLE_HEADER, *(_format_row(row) for row in rows)])
 
 
-def published_table(rows: list[Row], transformers_version: str) -> str:
+def published_table(rows: list[Row], transformers_version: str, control: dict | None = None) -> str:
     """The publishable table: results appear ONLY for rows whose weights came
     from the official repo. A mirror-sourced run is written as SKIPPED (with a
     footnote if it passed) — enforced here through row.official, in code, so no
     calling convention can leak mirror numbers into docs/parity.md.
+
+    `control` (the most recent --negative-control record) appends a "Harness
+    validity check" note: evidence the comparator reports FAIL on a real fault.
     """
     lines = [
         f"<!-- generated by `python verify.py` — torch {torch.__version__}, "
@@ -375,6 +457,18 @@ def published_table(rows: list[Row], transformers_version: str) -> str:
             )
     if footnotes:
         lines += ["", *footnotes]
+    if control is not None:
+        lines += [
+            "",
+            "## Harness validity check",
+            "",
+            f"*Negative control (`python verify.py --negative-control`, {control['date']}): "
+            f"after a clean PASS on {control['model']}, one mid-layer weight was perturbed in "
+            f"our model only (`{control['perturbation']}`) and pass B was rerun against the same "
+            f"recorded reference. The harness reported FAIL: max abs logit diff "
+            f"{control['max_abs']:.2e} (gate: {PASS_MAX_ABS:.0e}), greedy top-1 "
+            f"{control['agree']}/{control['agree_total']} — the comparator detects real deviations.*",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -414,6 +508,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="force mmap low-mem mode (fp32 weights streamed from an on-disk copy); "
         "otherwise enabled automatically when a model would not fit comfortably in RAM",
     )
+    parser.add_argument(
+        "--negative-control",
+        action="store_true",
+        help="after the normal passes, perturb one mid-layer weight in OUR model and "
+        "rerun the comparison — the harness must report FAIL or the comparator is "
+        "broken (exit 2); with --model all the control runs on qwen25 only",
+    )
     return parser
 
 
@@ -435,20 +536,59 @@ def main(argv: list[str] | None = None) -> int:
     # Fail fast on the missing extra before any multi-gigabyte download starts.
     transformers = _import_transformers()
 
-    rows = [
-        verify_model(key, weights.REGISTRY[key], args.steps, args.allow_mirror, args.low_mem)
-        for key in keys
-    ]
+    # One control validates the comparator; with --model all it runs on qwen25
+    # (the cheapest model) rather than doubling every multi-hour mmap run.
+    control_key = "qwen25" if args.model == "all" else args.model
+
+    rows: list[Row] = []
+    control: dict | None = None
+    for key in keys:
+        row, ctl = verify_model(
+            key, weights.REGISTRY[key], args.steps, args.allow_mirror, args.low_mem,
+            negative_control=args.negative_control and key == control_key,
+        )
+        rows.append(row)
+        if ctl is not None:
+            control = ctl
 
     progress("")  # separates the progress stream from the table when both hit a terminal
     print(console_table(rows))
 
+    if control is not None:
+        detected = control["harness_detected_fault"]
+        print(
+            f"\nnegative control ({control['model']}, {control['perturbation']}): "
+            f"max {control['max_abs']:.2e} · top-1 {control['agree']}/{control['agree_total']} → "
+            + ("FAIL as expected — comparator works" if detected else "PASS — COMPARATOR BROKEN")
+        )
+        if detected:
+            CONTROL_FILE.parent.mkdir(parents=True, exist_ok=True)
+            CONTROL_FILE.write_text(json.dumps(control, indent=2) + "\n", encoding="utf-8")
+            progress(f"negative-control record written to {CONTROL_FILE}")
+
     if args.out:
+        # Prefer this run's control; otherwise republish the persisted record so
+        # the validity note survives --out runs that skip the control.
+        published_control = control if control is not None else (
+            json.loads(CONTROL_FILE.read_text()) if CONTROL_FILE.exists() else None
+        )
+        if published_control is not None and not published_control.get("harness_detected_fault"):
+            published_control = None  # never publish a broken-comparator record as validity evidence
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(published_table(rows, transformers.__version__), encoding="utf-8")
+        out_path.write_text(
+            published_table(rows, transformers.__version__, control=published_control),
+            encoding="utf-8",
+        )
         progress(f"published table written to {out_path}")
 
+    if control is not None and not control["harness_detected_fault"]:
+        print(
+            "\nERROR: the perturbed model still PASSED — the comparator cannot detect a real "
+            "fault. Do not trust any PASS row until this is fixed.",
+            file=sys.stderr,
+        )
+        return 2
     return 1 if any(row.status == "FAIL" for row in rows) else 0
 
 

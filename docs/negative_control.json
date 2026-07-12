@@ -1,0 +1,12 @@
+{
+  "model": "Qwen2.5-0.5B",
+  "perturbation": "layers.12.mlp.down_proj.weight *= 1.01",
+  "max_abs": 0.09909439086914062,
+  "mean_abs": 0.00494512038059347,
+  "agree": 249,
+  "agree_total": 250,
+  "harness_detected_fault": true,
+  "date": "2026-07-11",
+  "torch": "2.5.1",
+  "transformers": "4.46.2"
+}
