@@ -3,3 +3,6 @@
 | Model | Weights | Max abs logit diff | Mean abs logit diff | Greedy top-1 | Status |
 |---|---|---:|---:|---:|---|
 | Qwen2.5-0.5B | Qwen/Qwen2.5-0.5B | 0.00e+00 | 0.00e+00 | 250/250 | PASS |
+| Llama-3.2-1B | meta-llama/Llama-3.2-1B | — | — | — | SKIPPED (gated) |
+
+*Llama-3.2-1B parity was additionally confirmed against the tensor-identical unsloth/Llama-3.2-1B mirror during development; the row above will be populated only from official meta-llama weights.*
