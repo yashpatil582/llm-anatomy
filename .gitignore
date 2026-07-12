@@ -3,3 +3,13 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 *.egg-info/
+
+# weights and checkpoint artifacts — never in git (they live in the HF cache)
+*.safetensors
+*.safetensors.index.json
+*.bundle
+
+# local envs and run outputs
+.venv*/
+nohup.out
+remote_parity_mistral.md

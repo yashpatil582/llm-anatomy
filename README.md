@@ -230,3 +230,14 @@ actually needed) a defaulted `ModelConfig` field — Gemma-2 and Mistral above l
 exactly that way (plus tiny-scale HF cross-parity tests, the pattern in
 `tests/test_gemma2.py`). Planned: Phi (partial rotary), GPT-2 (learned positions,
 LayerNorm), Mixtral (MoE), and friends.
+
+## License
+
+The code is [MIT](LICENSE). Model weights are **not** distributed with this repo —
+they download from their official Hugging Face repos and remain governed by their
+own licenses:
+
+- Qwen2.5-0.5B — [Apache 2.0](https://huggingface.co/Qwen/Qwen2.5-0.5B/blob/main/LICENSE)
+- Llama-3.2-1B — [Llama 3.2 Community License](https://huggingface.co/meta-llama/Llama-3.2-1B/blob/main/LICENSE.txt)
+- Gemma-2-2B — [Gemma Terms of Use](https://ai.google.dev/gemma/terms)
+- Mistral-7B-v0.1 — [Apache 2.0](https://huggingface.co/mistralai/Mistral-7B-v0.1)
