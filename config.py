@@ -47,3 +47,15 @@ class ModelConfig:
     rope_scaling: RopeScaling | None = None
     attention_bias: bool = False   # True = bias on q/k/v projections ONLY (o_proj never has one)
     tie_word_embeddings: bool = True
+    # Sliding-window attention (Mistral: every layer; Gemma-2: even layers only —
+    # which layers slide is the model file's business, the width lives here).
+    sliding_window: int | None = None
+    # Gemma-2 logit soft-capping: cap * tanh(x / cap). The attention cap is why
+    # Gemma-2 is eager-only — it sits between the scores and the softmax, where
+    # F.scaled_dot_product_attention cannot be intercepted.
+    attn_logit_softcapping: float | None = None
+    final_logit_softcapping: float | None = None
+    # Gemma-2 attention scale is query_pre_attn_scalar ** -0.5 — NOT derived from
+    # head_dim (they coincide on 2B, diverge on 27B; deriving would silently break).
+    query_pre_attn_scalar: float | None = None
+    scale_embeddings: bool = False  # Gemma multiplies embeddings by sqrt(hidden_size)

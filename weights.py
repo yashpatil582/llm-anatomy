@@ -26,7 +26,9 @@ from safetensors.torch import load_file, save_file
 
 from config import ModelConfig
 from core.rope import compute_inv_freq
+from models.gemma2 import GEMMA2_2B, Gemma2
 from models.llama3 import LLAMA32_1B, Llama3
+from models.mistral7b import MISTRAL_7B, SWA_PROBE_PROMPT, Mistral7B
 from models.qwen25 import QWEN25_0_5B, Qwen25
 from tokenizer import Tokenizer
 
@@ -41,6 +43,19 @@ class ArchSpec:
     model_cls: type
     gated: bool
     mirror_repo: str | None  # dev-only fallback for gated repos; None for ungated models
+    # How verify.py must load the HF reference. Gemma-2 needs both: eager
+    # attention (soft-capping is SDPA-incompatible) and a pre-sized HybridCache
+    # (4.46.2 auto-creates one sized to the PROMPT, which crashes step 1 of the
+    # decode loop).
+    ref_attn_impl: str | None = None
+    ref_hybrid_cache: bool = False
+    # Model-specific parity prompts appended to verify.PROMPTS (e.g. Mistral's
+    # >4500-token probe, without which its sliding window would never engage).
+    extra_prompts: tuple[str, ...] = ()
+    # Machines below this cannot verify the model (fp32 weights would drown RAM
+    # and disk); verify.py reports PENDING (remote verification) and never even
+    # downloads — see scripts/remote_verify.md. 0 = verifiable anywhere mmap works.
+    min_ram_gb: float = 0.0
 
 
 REGISTRY: dict[str, ArchSpec] = {
@@ -48,6 +63,17 @@ REGISTRY: dict[str, ArchSpec] = {
     # The mirror is a dev-only fallback (tensor-identical re-upload); verify.py
     # structurally refuses to publish mirror-sourced results to the parity table.
     "llama3": ArchSpec(LLAMA32_1B, Llama3, gated=True, mirror_repo="unsloth/Llama-3.2-1B"),
+    "gemma2": ArchSpec(
+        GEMMA2_2B, Gemma2, gated=True, mirror_repo=None,
+        ref_attn_impl="eager", ref_hybrid_cache=True,
+    ),
+    # 28 GB of fp32 weights: structurally remote-only (min_ram_gb) — verify.py
+    # reports PENDING on small machines without downloading a byte. The extra
+    # prompt pushes prefill+decode past the 4096 window (see models/mistral7b.py).
+    "mistral7b": ArchSpec(
+        MISTRAL_7B, Mistral7B, gated=False, mirror_repo=None,
+        extra_prompts=(SWA_PROBE_PROMPT,), min_ram_gb=40.0,
+    ),
 }
 
 # Weights, configs, and tokenizer files only — never .bin duplicates or READMEs.
@@ -70,7 +96,8 @@ def _print_gating_instructions(cfg: ModelConfig, repo: str) -> None:
                 "To enable it:",
                 f"  1. Accept the license at https://huggingface.co/{repo}",
                 "  2. Create a READ token at https://huggingface.co/settings/tokens",
-                "  3. export HF_TOKEN=hf_...",
+                "  3. export HF_TOKEN=hf_...  (or `huggingface-cli login` once — the",
+                "     cached token is picked up automatically when HF_TOKEN is unset)",
                 "Qwen2.5-0.5B needs no token:  python verify.py --model qwen25",
                 "=" * 60,
             ]
@@ -105,15 +132,19 @@ def download(model_key: str, repo_override: str | None = None) -> tuple[Path, st
     return Path(path), repo
 
 
-def map_hf_name(hf_name: str) -> str | None:
+def map_hf_name(hf_name: str, tied: bool = True) -> str | None:
     """Translate a checkpoint tensor name to ours; None means intentionally skipped.
 
     Unknown names raise KeyError rather than being dropped: a silently ignored
     tensor would leave some layer randomly initialized, and the model would
     still "work" — the worst kind of bug.
+
+    `tied` mirrors the model's tie_word_embeddings: tied checkpoints do not
+    even ship lm_head.weight (and our tied models reuse the embedding matrix),
+    while Mistral's untied head is a real tensor that must land in lm_head.
     """
     if hf_name == "lm_head.weight":
-        return None  # tied with embed_tokens; not even present in these checkpoints
+        return None if tied else "lm_head.weight"
     if hf_name in ("model.embed_tokens.weight", "model.norm.weight"):
         return hf_name.removeprefix("model.")
 
@@ -137,6 +168,8 @@ def map_hf_name(hf_name: str) -> str | None:
         if len(rest) == 2 and rest[1] == "weight" and rest[0] in (
             "input_layernorm",
             "post_attention_layernorm",
+            "pre_feedforward_layernorm",    # Gemma-2 sandwich norms — strict
+            "post_feedforward_layernorm",   # accounting rejects them elsewhere
         ):
             return f"{prefix}.{rest[0]}.weight"
 
@@ -238,7 +271,7 @@ def load_model(
         mapped: dict[str, torch.Tensor] = {}
         assigned: dict[str, str] = {}
         for hf_name, tensor in hf_state.items():
-            ours = map_hf_name(hf_name)  # raises KeyError on unknown names
+            ours = map_hf_name(hf_name, tied=spec.config.tie_word_embeddings)  # raises KeyError on unknown names
             if ours is None:
                 continue
             if ours in assigned:
@@ -277,7 +310,7 @@ def load_model(
     for shard in shards:
         with safe_open(shard, framework="pt", device="cpu") as f:
             for hf_name in f.keys():
-                ours = map_hf_name(hf_name)  # raises KeyError on unknown names
+                ours = map_hf_name(hf_name, tied=spec.config.tie_word_embeddings)  # raises KeyError on unknown names
                 if ours is None:
                     skipped.append(hf_name)
                     continue

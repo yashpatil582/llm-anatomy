@@ -141,7 +141,7 @@ def _import_transformers():
     return transformers
 
 
-def _load_reference_low_mem(transformers, snapshot_path: "Path", fp32_dir: "Path"):
+def _load_reference_low_mem(transformers, snapshot_path: "Path", fp32_dir: "Path", attn_impl: str | None):
     """Build the HF reference with mmap-backed fp32 weights (see weights.ensure_fp32_shards).
 
     Same architecture code, same config, same fp32 values as from_pretrained —
@@ -153,7 +153,9 @@ def _load_reference_low_mem(transformers, snapshot_path: "Path", fp32_dir: "Path
 
     cfg = transformers.AutoConfig.from_pretrained(snapshot_path)
     with torch.device("meta"):
-        ref = transformers.AutoModelForCausalLM.from_config(cfg, torch_dtype=torch.float32)
+        ref = transformers.AutoModelForCausalLM.from_config(
+            cfg, torch_dtype=torch.float32, attn_implementation=attn_impl
+        )
 
     result = ref.load_state_dict(weights.load_fp32_state(fp32_dir), assign=True, strict=False)
     missing = [k for k in result.missing_keys if k != "lm_head.weight"]  # tied; absent from checkpoint
@@ -168,7 +170,15 @@ def _load_reference_low_mem(transformers, snapshot_path: "Path", fp32_dir: "Path
     for module in ref.modules():
         rot = getattr(module, "rotary_emb", None)
         if rot is not None and any(b.is_meta for b in rot.buffers()):
-            module.rotary_emb = type(rot)(config=cfg, device="cpu")
+            try:
+                module.rotary_emb = type(rot)(config=cfg, device="cpu")
+            except TypeError:
+                # Gemma2/Mistral rotary in 4.46.2 is old-style and PER LAYER:
+                # __init__(dim, max_position_embeddings, base). Its plain
+                # int/float attributes survive meta construction — reuse them.
+                module.rotary_emb = type(rot)(
+                    rot.dim, max_position_embeddings=rot.max_position_embeddings, base=rot.base
+                )
 
     leftovers = [n for n, t in list(ref.named_parameters()) + list(ref.named_buffers()) if t.is_meta]
     if leftovers:
@@ -178,8 +188,10 @@ def _load_reference_low_mem(transformers, snapshot_path: "Path", fp32_dir: "Path
 
 
 def reference_pass(
+    spec: "weights.ArchSpec",
     source_repo: str,
     snapshot_path: "Path",
+    prompts: list[str],
     prompt_ids: list[list[int]],
     steps: int,
     low_mem: bool,
@@ -191,7 +203,7 @@ def reference_pass(
     # add_special_tokens, which covers Llama's prepended BOS). The same ids then
     # drive both models, so tokenization can never masquerade as a model bug.
     hf_tokenizer = transformers.AutoTokenizer.from_pretrained(source_repo)
-    for prompt, ids in zip(PROMPTS, prompt_ids):
+    for prompt, ids in zip(prompts, prompt_ids):
         hf_ids = hf_tokenizer.encode(prompt)
         if ids != hf_ids:  # a real raise, not an assert: the gate must survive python -O
             raise RuntimeError(
@@ -200,22 +212,37 @@ def reference_pass(
                 f"  AutoTokenizer: {hf_ids}"
             )
 
+    attn_note = spec.ref_attn_impl or "default sdpa"
     if low_mem:
-        progress(f"pass A: loading HF reference {source_repo} (fp32, CPU, sdpa, mmap low-mem mode)")
+        progress(f"pass A: loading HF reference {source_repo} (fp32, CPU, {attn_note}, mmap low-mem mode)")
         import weights
 
         fp32_dir = weights.ensure_fp32_shards(snapshot_path, source_repo)
-        ref = _load_reference_low_mem(transformers, snapshot_path, fp32_dir)
+        ref = _load_reference_low_mem(transformers, snapshot_path, fp32_dir, spec.ref_attn_impl)
     else:
-        progress(f"pass A: loading HF reference {source_repo} (fp32, CPU, default sdpa attention)")
-        ref = transformers.AutoModelForCausalLM.from_pretrained(source_repo, torch_dtype=torch.float32)
+        progress(f"pass A: loading HF reference {source_repo} (fp32, CPU, {attn_note} attention)")
+        ref = transformers.AutoModelForCausalLM.from_pretrained(
+            source_repo, torch_dtype=torch.float32, attn_implementation=spec.ref_attn_impl
+        )
         ref.eval()
 
     records: list[PromptRecord] = []
     with torch.inference_mode():
         for i, ids in enumerate(prompt_ids, start=1):
             progress(f"pass A · prompt {i}/{len(prompt_ids)}: prefill {len(ids)} tokens + {steps} greedy steps")
-            out = ref(torch.tensor([ids], dtype=torch.long), use_cache=True)
+            if spec.ref_hybrid_cache:
+                # Gemma2 in 4.46.2 auto-creates a HybridCache sized to the
+                # PROMPT, so the first decode step would index past its end.
+                # Pre-size it for prompt + continuation instead.
+                from transformers.cache_utils import HybridCache
+
+                cache = HybridCache(
+                    ref.config, batch_size=1, max_cache_len=len(ids) + steps,
+                    device="cpu", dtype=torch.float32,
+                )
+                out = ref(torch.tensor([ids], dtype=torch.long), past_key_values=cache, use_cache=True)
+            else:
+                out = ref(torch.tensor([ids], dtype=torch.long), use_cache=True)
             # .clone() detaches our recording from the model's output buffer.
             prefill_logits = out.logits[0].clone()
 
@@ -321,7 +348,22 @@ def verify_model(
     import weights
 
     cfg = spec.config
-    progress(f"\n=== {cfg.name} · parity vs {cfg.hf_repo} · {len(PROMPTS)} prompts x {steps} steps ===")
+    prompts = [*PROMPTS, *spec.extra_prompts]
+    progress(f"\n=== {cfg.name} · parity vs {cfg.hf_repo} · {len(prompts)} prompts x {steps} steps ===")
+
+    # Structural guard for models whose fp32 weights drown this machine (28 GB
+    # for Mistral-7B vs 8 GB of RAM): report PENDING and download NOTHING.
+    # A big-RAM box (scripts/remote_verify.md) sails through the same check.
+    ram_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+    if spec.min_ram_gb and ram_gb < spec.min_ram_gb:
+        progress(
+            f"{cfg.name} needs ≥{spec.min_ram_gb:.0f} GB RAM to verify (this machine: {ram_gb:.0f} GB) — "
+            "PENDING remote verification, see scripts/remote_verify.md (nothing downloaded)"
+        )
+        return Row(
+            name=cfg.name, official_repo=cfg.hf_repo,
+            source_repo=None, official=False, status="PENDING",
+        ), None
 
     # Resolve the weight source and get our tokenizer WITHOUT building the model:
     # our model must not be materialized while the HF reference runs (8 GB RAM —
@@ -346,7 +388,7 @@ def verify_model(
     tokenizer = weights.Tokenizer(snapshot_path)
 
     official = source_repo == cfg.hf_repo
-    prompt_ids = [tokenizer.encode(p) for p in PROMPTS]
+    prompt_ids = [tokenizer.encode(p) for p in prompts]
 
     # Low-mem (mmap) mode when the fp32 weights alone would eat >40% of physical
     # RAM: anonymous fp32 pages of that size thrash swap on this class of machine.
@@ -360,10 +402,10 @@ def verify_model(
             f"{ram_bytes / 2**30:.0f} GB RAM — weights will be mmap'd from an fp32 on-disk copy"
         )
 
-    records = reference_pass(source_repo, snapshot_path, prompt_ids, steps, low_mem)
+    records = reference_pass(spec, source_repo, snapshot_path, prompts, prompt_ids, steps, low_mem)
     max_abs, mean_abs, agree, _ = our_pass(model_key, source_repo, records, steps, low_mem)
 
-    agree_total = len(PROMPTS) * steps
+    agree_total = len(prompts) * steps
     status = "PASS" if (max_abs < PASS_MAX_ABS and agree == agree_total) else "FAIL"
     progress(f"{cfg.name}: max {max_abs:.2e} · mean {mean_abs:.2e} · top-1 {agree}/{agree_total} → {status}")
 
@@ -411,6 +453,8 @@ _TABLE_HEADER = [
 
 
 def _format_row(row: Row) -> str:
+    if row.status == "PENDING":
+        return f"| {row.name} | {row.official_repo} | — | — | — | PENDING (remote verification) |"
     if row.status == "SKIPPED":
         return f"| {row.name} | {row.official_repo} | — | — | — | SKIPPED (gated) |"
     weights_cell = (
@@ -445,6 +489,9 @@ def published_table(rows: list[Row], transformers_version: str, control: dict | 
     ]
     footnotes = []
     for row in rows:
+        if row.status == "PENDING":
+            lines.append(_format_row(row))  # no numbers to leak — publish as-is
+            continue
         if row.official and row.status != "SKIPPED":
             lines.append(_format_row(row))
             continue
@@ -566,6 +613,18 @@ def main(argv: list[str] | None = None) -> int:
             CONTROL_FILE.write_text(json.dumps(control, indent=2) + "\n", encoding="utf-8")
             progress(f"negative-control record written to {CONTROL_FILE}")
 
+    # The broken-comparator gate runs BEFORE --out: a comparator that cannot
+    # detect a real fault must not be allowed to overwrite the published table
+    # with the PASS rows it just produced.
+    if control is not None and not control["harness_detected_fault"]:
+        print(
+            "\nERROR: the perturbed model still PASSED — the comparator cannot detect a real "
+            "fault. Do not trust any PASS row until this is fixed."
+            + (f" Nothing was written to {args.out}." if args.out else ""),
+            file=sys.stderr,
+        )
+        return 2
+
     if args.out:
         # Prefer this run's control; otherwise republish the persisted record so
         # the validity note survives --out runs that skip the control.
@@ -582,13 +641,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         progress(f"published table written to {out_path}")
 
-    if control is not None and not control["harness_detected_fault"]:
-        print(
-            "\nERROR: the perturbed model still PASSED — the comparator cannot detect a real "
-            "fault. Do not trust any PASS row until this is fixed.",
-            file=sys.stderr,
-        )
-        return 2
     return 1 if any(row.status == "FAIL" for row in rows) else 0
 
 
