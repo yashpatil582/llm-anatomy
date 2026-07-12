@@ -1,0 +1,24 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          # CPU wheels first: the default PyPI torch drags the multi-GB CUDA
+          # stack onto a runner with no GPU; the tests are fp32-CPU anyway.
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[verify,dev]"
+      - name: Run tests
+        run: python -m pytest tests/ -q

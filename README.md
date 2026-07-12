@@ -1,5 +1,7 @@
 # llm-anatomy
 
+[![tests](https://github.com/yashpatil582/llm-anatomy/actions/workflows/tests.yml/badge.svg)](https://github.com/yashpatil582/llm-anatomy/actions/workflows/tests.yml)
+
 From-scratch PyTorch reimplementations of LLM architectures — each model one readable
 file — that load the **official HF safetensors** and match **HF transformers' logits**
 to a published, falsifiable tolerance. No `transformers` code anywhere in the model
