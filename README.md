@@ -2,6 +2,13 @@
 
 [![tests](https://github.com/yashpatil582/llm-anatomy/actions/workflows/tests.yml/badge.svg)](https://github.com/yashpatil582/llm-anatomy/actions/workflows/tests.yml)
 
+Modern open LLMs — Qwen 2.5, Llama 3.2, Gemma 2, Mistral 7B — look interchangeable
+from the outside; this repo rebuilds all four in plain PyTorch to show, line by
+line, where they actually differ. Each rebuild is held to a standard stronger than
+"the output looks right": loaded with the official weights, it must reproduce the
+reference implementation's raw output numbers, and the checker itself must prove it
+can catch a deliberately broken model before any PASS is trusted.
+
 From-scratch PyTorch reimplementations of LLM architectures — each model one readable
 file — that load the **official HF safetensors** and match **HF transformers' logits**
 to a published, falsifiable tolerance. No `transformers` code anywhere in the model
@@ -74,6 +81,26 @@ python verify.py --model qwen25
 `generate.py` runs greedy (default) or top-p sampling with a preallocated KV cache,
 on CPU (fp32) or Apple Silicon MPS (fp16), streaming tokens as they decode.
 
+## See it run
+
+```bash
+python generate.py --model qwen25 --prompt "The capital of France is" --max-new-tokens 40
+```
+
+stdout carries exactly the prompt echo plus the continuation, streamed token by
+token as each one decodes (a token boundary can split a multi-byte UTF-8
+character, so incomplete characters are held back until their bytes resolve —
+CJK output streams cleanly, no replacement-character flicker). When generation
+ends, one footer line goes to **stderr**, so stdout can be piped clean:
+
+```text
+The capital of France is <continuation streams here, token by token>
+<N> tokens · <T>s · <N/T> tok/s · Qwen/Qwen2.5-0.5B · device=cpu · dtype=float32
+```
+
+(Model text and speed depend on your machine and flags, so none are quoted here —
+run the command; the second line is the stderr footer, verbatim in format.)
+
 ## Enabling the gated models (Llama-3.2-1B, Gemma-2-2B)
 
 The official repos are license-gated:
@@ -93,6 +120,25 @@ Mistral-7B-v0.1 is ungated (Apache-2.0) but verifies remotely — see
 [scripts/remote_verify.md](scripts/remote_verify.md).
 
 ## Anatomy: four models, one skeleton
+
+Every model file opens with its own ASCII diagram of the network it builds. This
+is the skeleton they all share, as drawn at the top of
+[models/qwen25.py](models/qwen25.py):
+
+```text
+input_ids (B, T)
+    │
+embed_tokens ──────────────────────────── 151936 × 896 (tied with the LM head)
+    │
+┌── 24 × DecoderBlock ─────────────────────────────────────────────┐
+│   x = x + Attention(RMSNorm(x))     ← "input_layernorm"          │
+│   x = x + SwiGLU-MLP(RMSNorm(x))    ← "post_attention_layernorm" │
+└───────────────────────────────────────────────────────────────────┘
+    │
+RMSNorm ("model.norm")
+    │
+logits = h @ embed_tokensᵀ            ← tied head: one tensor, used twice
+```
 
 The model files are deliberately near-identical — the diff **is** the lesson:
 
